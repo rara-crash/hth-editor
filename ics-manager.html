@@ -129,6 +129,11 @@
     <p class="note">実装は近藤科学『ICS3.5/3.6 ソフトウェアマニュアル コマンドリファレンス』に基づきます。CMD上位3bit: 100=Position / 101=Read / 110=Write / 111=ID、下位5bit=ID。サブコマンド: 0x00 EEPROM / 0x01 STRC / 0x02 SPD / 0x03 CUR / 0x04 TMP。ポジションは 7500 が中立、3500–11500、データは7bitずつ2バイトに分割。単線バスのため送信コマンドがそのままエコーで戻り、応答はその後ろに続きます（このログでも echo を表示）。通信設定: 8bit・偶数パリティ・フロー制御なし。実機での最終確認は未実施です。</p>
   </div>
 </main>
+<footer style="background:var(--panel);border-top:3px solid var(--ink);padding:12px 16px 14px;">
+  <div style="font-family:monospace;font-weight:700;font-size:11px;letter-spacing:.16em;margin-bottom:6px;">DISCLAIMER <span style="background:var(--acc);padding:1px 7px;">非公式ファンメイド</span></div>
+  <p class="note" style="max-width:960px;">HTHは近藤科学株式会社およびHypergryphとは無関係の、個人による非公式ファンメイドツールです。RCB-4／ICSサーボとの接続・操作は利用者自身の責任で行ってください。本ツールの使用によって生じた機器の破損・損害について作者は責任を負いません。</p>
+</footer>
+<div class="hazard"></div>
 <div class="hazard"></div>
 
 <script>
