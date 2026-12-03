@@ -3221,22 +3221,68 @@ function rcbDecompile(bytes, base) {
     }
   });
   // 第3段: 分岐をキーへ付ける
+  //   次の 2 つの形を読む:
+  //   (a) rcbCompile の形: [条件] → 条件つきジャンプで skip へ → (回数の条件) → 条件なしジャンプで飛び先のキーへ → skip:
+  //       条件つきジャンプは「分岐しないとき」に skip へ飛ぶので、分岐する条件はその逆になる
+  //   (b) それ以外 (HTH4 など): 条件つきジャンプが直接キーを指す
+  //   補間待ち・タイマー待ちのループ (直前の比較命令へ戻るジャンプ) は分岐ではないので黙って飛ばす
   const btnNames = mask => Object.entries(RCBC.BTN).filter(([, b]) => mask & b).map(([n]) => n);
-  let pendingBtn = null, skipWaitJump = false, lastKey = -1, dead = false;
+  const pktEnd = q => q.at + q.body.length + 2;
+  const isJump = q => q.body[0] === 0x0B && q.body.length === 5;
+  const jumpTarget = q => q.body[1] | (q.body[2] << 8) | (q.body[3] << 16);
+  // pi の条件つきジャンプが (a) の形なら、そのあとの条件なしジャンプの番号を返す
+  const guardJumpOf = (pi, target) => {
+    for (let j = pi + 1; j < pkts.length; j++) {
+      const q = pkts[j], o = q.body[0];
+      if (pktKey[j] >= 0 || o === 0x0D || o === 0x10) return -1;
+      if (isJump(q)) {
+        if (q.body[4] !== 0x00) { if (jumpTarget(q) !== target) return -1; continue; }
+        return pktEnd(q) === target ? j : -1;
+      }
+      if (![0x00, 0x01, 0x06, 0x07].includes(o)) return -1;
+    }
+    return -1;
+  };
+  let pendingBtn = null, pendingCount = null, guard = null, guardEnd = -1, skipWaitJump = false, lastKey = -1, dead = false;
   pkts.forEach((p, pi) => {
     const body = p.body, op = body[0];
-    if (pktKey[pi] >= 0) { lastKey = pktKey[pi]; pendingBtn = null; dead = false; if (isWait[pi]) skipWaitJump = true; return; }
-    if (op === 0x0B && body.length === 5) {
+    if (pktKey[pi] >= 0) { lastKey = pktKey[pi]; pendingBtn = null; pendingCount = null; guard = null; dead = false; if (isWait[pi]) skipWaitJump = true; return; }
+    if (isJump(p)) {
       if (dead) return;   // RET や条件なしジャンプの後ろにある到達不能なジャンプは飛ばす
-      if (skipWaitJump) { skipWaitJump = false; pendingBtn = null; return; }
-      const target = body[1] | (body[2] << 8) | (body[3] << 16);
+      if (skipWaitJump) { skipWaitJump = false; pendingBtn = null; pendingCount = null; return; }
+      const target = jumpTarget(p);
       const cond = body[4];
+      // 補間待ち・タイマー待ち: 直前の比較命令へ戻るループ
+      if (cond !== 0x00 && pi > 0 && target === pkts[pi - 1].at && pkts[pi - 1].body[0] === 0x07) { pendingBtn = null; pendingCount = null; return; }
+      // (a) の形: 分岐しない条件 → skip
+      if (cond !== 0x00) {
+        const gj = guardJumpOf(pi, target);
+        if (gj >= 0) {
+          if (!guard) guard = {};
+          guardEnd = gj;
+          if (pendingBtn !== null) {
+            // AND: Z = 1 ならどれも押していない / CMP: Z = 1 なら押し方が一致
+            const pressedZ = pendingBtn.op === 0x07;
+            const skipWhenPressed = (cond === RCBC.J_IF_Z) === pressedZ;
+            guard.if = btnNames(pendingBtn.mask);
+            if (skipWhenPressed) guard.not = true;
+          } else if (pendingCount !== null && cond === RCBC.J_IF_Z) {
+            guard.n = pendingCount;
+          } else warnings.push(`0x${p.at.toString(16)}: 条件つきの分岐を読み取れませんでした`);
+          pendingBtn = null; pendingCount = null;
+          return;
+        }
+      }
       const tk = addrToKey[target];
-      if (tk === undefined) { warnings.push(`0x${p.at.toString(16)}: 分岐先 (0x${target.toString(16)}) がキーに無いので取り込めません`); pendingBtn = null; return; }
-      if (lastKey < 0) { pendingBtn = null; return; }
+      if (tk === undefined) { warnings.push(`0x${p.at.toString(16)}: 分岐先 (0x${target.toString(16)}) がキーに無いので取り込めません`); pendingBtn = null; pendingCount = null; guard = null; return; }
+      if (lastKey < 0) { pendingBtn = null; pendingCount = null; guard = null; return; }
       const prev = keys[lastKey];
       if (cond === 0x00) {
-        if (!prev.go) prev.go = { to: tk };
+        if (guard && guardEnd === pi) {
+          if (!prev.go) prev.go = { to: tk, ...guard };
+          else warnings.push(`0x${p.at.toString(16)}: 2 つ目の分岐は取り込めませんでした`);
+          guard = null;
+        } else if (!prev.go) prev.go = { to: tk };
         else if (prev.go.to !== tk) {
           keys.push(JSON.parse(JSON.stringify(keys[tk])));
           warnings.push(`0x${p.at.toString(16)}: 条件なしの合流 (キー ${tk} へ) を、末尾への複製で再現しました`);
@@ -3244,11 +3290,11 @@ function rcbDecompile(bytes, base) {
         dead = true;
       } else if (pendingBtn !== null) {
         if (!prev.go) {
-          prev.go = { to: tk, if: btnNames(pendingBtn) };
+          prev.go = { to: tk, if: btnNames(pendingBtn.mask) };
           if (cond === 0x04) prev.go.not = true;
         } else warnings.push(`0x${p.at.toString(16)}: 2 つ目のボタン分岐は取り込めませんでした`);
       } else warnings.push(`0x${p.at.toString(16)}: 条件つきの分岐を読み取れませんでした`);
-      pendingBtn = null;
+      pendingBtn = null; pendingCount = null;
       return;
     }
     if (op === 0x0D) { dead = true; return; }
@@ -3259,9 +3305,10 @@ function rcbDecompile(bytes, base) {
       return;
     }
     if (op === 0x07 || op === 0x01) {
-      if (body[1] === 0x82 && body.length >= 7) {
+      if (body[1] === 0x82 && body.length >= 6) {
         const a16 = body[2] | (body[3] << 8);
-        if (a16 === RCBC.BUTTONS) pendingBtn = (body[5] << 8) | body[6];
+        if (a16 === RCBC.BUTTONS && body.length >= 7) pendingBtn = { mask: (body[5] << 8) | body[6], op };
+        else if (op === 0x07 && a16 >= RCBC.COUNTER && a16 < RCBC.COUNTER + RCBC.COUNTERS) pendingCount = body[5];
       }
       return;
     }
